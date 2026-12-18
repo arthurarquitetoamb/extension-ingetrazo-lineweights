@@ -1,5 +1,6 @@
 # Layer Lineweights for IngeTrazo
 # GPL-3.0-or-later
+import json
 import logging
 import math
 import os
@@ -44,6 +45,30 @@ STANDARD_WEIGHTS_MM = [0.05, 0.09, 0.13, 0.15, 0.18, 0.20,
                        0.25, 0.30, 0.35, 0.40, 0.50, 0.60,
                        0.70, 0.80, 0.90, 1.00, 1.40, 2.00]
 DEFAULT_LINEWEIGHT_MM = 0.25
+PLUGIN_KEY = "layer_lineweights"
+STATE_VERSION = 1
+
+
+def _document_window(candidate):
+    """Top-level IngeTrazo window behind ``candidate``, if any."""
+    if candidate is None:
+        return None
+    try:
+        win = candidate.window()
+    except Exception:
+        return None
+    if win is None or not hasattr(win, "documents"):
+        return None
+    return win
+
+
+def _window_active_viewport(win):
+    if win is None:
+        return None
+    try:
+        return getattr(win, "viewport", None)
+    except Exception:
+        return None
 
 
 def _get_layers(scene):
@@ -148,12 +173,30 @@ def _face_is_front(face, eye):
     return sum(normal[i] * view[i] for i in range(3)) > 0
 
 
+def _is_silhouette(edge):
+    faces = list(getattr(edge, "faces", None) or [])
+    if len(faces) < 2 or _eye is None:
+        return False
+    signs = [_face_is_front(face, _eye) for face in faces]
+    return any(signs) and not all(signs)
+
+
 def _ensure_occlusion_cache(scene):
     global _occlusion_cache_key, _occlusion_cache_tris, _occlusion_edge_cache
     if _eye is None or scene is None:
         return None
+    section_key = tuple(
+        (tuple(round(v, 4) for v in _point(getattr(item, "lo", (0, 0, 0)))),
+         tuple(round(v, 4) for v in _point(getattr(item, "hi", (0, 0, 0)))),
+         bool(getattr(item, "active", False)))
+        for item in list(getattr(scene, "section_boxes", None) or []))
+    section_key += tuple(
+        (tuple(round(v, 4) for v in _point(getattr(item, "normal", (0, 0, 0)))),
+         tuple(round(v, 4) for v in _point(getattr(item, "point", (0, 0, 0)))),
+         bool(getattr(item, "active", False)))
+        for item in list(getattr(scene, "section_planes", None) or []))
     key = (round(_eye[0], 3), round(_eye[1], 3), round(_eye[2], 3),
-           getattr(scene, "version", 0))
+           getattr(scene, "version", 0), section_key)
     if key == _occlusion_cache_key and _occlusion_cache_tris is not None:
         return _occlusion_cache_tris
     tris = []
@@ -163,6 +206,10 @@ def _ensure_occlusion_cache(scene):
             pts = [_point(v) for v in list(
                 getattr(face, "vertices", None) or [])]
             if len(pts) < 3:
+                continue
+            centre = tuple(sum(q[j] for q in pts) / len(pts)
+                           for j in range(3))
+            if _section_clip(scene, (centre, centre)) is None:
                 continue
             fid = id(face)
             p0 = pts[0]
@@ -743,7 +790,8 @@ def _collect_segments(scene):
                 _selected_segments.append(sel_clipped)
         if getattr(edge, "hidden", False) and not _wireframe:
             return
-        if _edge_is_soft(edge) and not _wireframe:
+        if _edge_is_soft(edge) and not _wireframe \
+                and not _is_silhouette(edge):
             return
         if skip_textured:
             faces = list(getattr(edge, "faces", None) or [])
@@ -1106,7 +1154,12 @@ def export_dxf_with_lineweights(path, scene, viewport=None,
 
 
 class _App:
-    """Scene/viewport resolved at action time."""
+    """Scene/viewport resolved at action time.
+
+    Never pinned to the viewport captured when the panel was built:
+    several projects can be open in the same window, and every
+    action (Refresh, table edits, export, overlay) belongs to the
+    document in front."""
 
     def __init__(self, app=None, viewport=None):
         self._app = app
@@ -1114,9 +1167,20 @@ class _App:
 
     @property
     def viewport(self):
-        if self._viewport is not None:
-            return self._viewport
-        return getattr(self._app, "viewport", None)
+        # Inside the app the window's active viewport always wins,
+        # even when there is none right now (workspace): returning
+        # the viewport captured at setup would draw the wrong file.
+        win = _document_window(self._viewport)
+        if win is not None:
+            return _window_active_viewport(win)
+        if self._app is not None:
+            try:
+                active = getattr(self._app, "viewport", None)
+            except Exception:
+                active = None
+            if active is not None:
+                return active
+        return self._viewport
 
     @property
     def scene(self):
@@ -1124,7 +1188,12 @@ class _App:
         scene = getattr(viewport, "scene", None)
         if scene is not None:
             return scene
-        return getattr(self._app, "scene", None)
+        if self._app is not None:
+            try:
+                return getattr(self._app, "scene", None)
+            except Exception:
+                return None
+        return None
 
     def world_to_pixels(self, points):
         viewport = self.viewport
@@ -1133,6 +1202,8 @@ class _App:
             points = numpy.array(points, dtype=float)
         except Exception:
             pass
+        if viewport is None:
+            return []
         result = viewport.world_to_pixels(points)
         # NumPy (px, py, in_front) arrays to triples.
         try:
@@ -1162,6 +1233,13 @@ class LayerLineweightsPanel(QWidget):
     def __init__(self, app=None, viewport=None):
         super().__init__()
         self._app = _App(app, viewport)
+        self._state_key = PLUGIN_KEY
+        try:
+            key = getattr(app, "key", None)
+        except Exception:
+            key = None
+        if key:
+            self._state_key = str(key)
         self.enabled = True
         self.use_layer_colors = True
         self.wireframe = False
@@ -1173,21 +1251,60 @@ class LayerLineweightsPanel(QWidget):
         self.section_width = 0.50
         self._layer_colors = {}
         self._layer_scales = {}
+        self._hide_known = set()
+        self._bound_scene = None
         self._building = False
+        self._loading_state = False
         self._build()
         self.refresh()
         self._register_overlay()
         if svg_out is not None:
             self._hook_svg_pens()
 
-    def _register_overlay(self):
+    def _sync_overlay(self):
+        """Keep the overlay child on the active document's viewport."""
         viewport = self._app.viewport
+        overlay = getattr(self, "_overlay_widget", None)
         if viewport is None:
-            return
-        self._overlay_widget = _OverlayWidget(self, viewport)
-        self._overlay_widget.setGeometry(viewport.rect())
-        self._overlay_widget.show()
-        self._overlay_widget.raise_()
+            if overlay is not None:
+                try:
+                    overlay.hide()
+                except Exception:
+                    pass
+            return None
+        if overlay is None:
+            overlay = _OverlayWidget(self, viewport)
+            self._overlay_widget = overlay
+            try:
+                overlay.setGeometry(viewport.rect())
+            except Exception:
+                pass
+            overlay.show()
+            overlay.raise_()
+            return viewport
+        try:
+            parent = overlay.parentWidget()
+        except Exception:
+            parent = None
+        if parent is not viewport:
+            # Another project came to the front: follow it, or its
+            # canvas would be left without the plugin drawing.
+            try:
+                overlay.setParent(viewport)
+                overlay.show()
+            except Exception:
+                pass
+        try:
+            if overlay.geometry() != viewport.rect():
+                overlay.setGeometry(viewport.rect())
+            overlay.raise_()
+            overlay.update()
+        except Exception:
+            pass
+        return viewport
+
+    def _register_overlay(self):
+        self._sync_overlay()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._follow_view)
         self._timer.start(50)
@@ -1562,15 +1679,41 @@ class LayerLineweightsPanel(QWidget):
 
         composer.export_pdf = export_pdf
 
+    def _ensure_active_document(self):
+        """Bring the table, controls and state of the document in
+        front when the window switched projects."""
+        try:
+            scene = self._app.scene
+        except Exception:
+            scene = None
+        if scene is getattr(self, "_bound_scene", None):
+            return False
+        if scene is None and getattr(self, "_bound_scene", None) is None:
+            return False
+        try:
+            self.refresh()
+        except Exception:
+            log.exception(
+                "Layer Lineweights: could not follow the active document")
+        return True
+
+    def _on_document_changed(self):
+        """Hook for app.on_document_changed / window documentChanged."""
+        try:
+            self._ensure_active_document()
+            self._sync_overlay()
+        except Exception:
+            log.exception("Layer Lineweights: document change failed")
+
     def _follow_view(self):
-        viewport = self._app.viewport
-        overlay = getattr(self, "_overlay_widget", None)
-        if viewport is None or overlay is None:
+        self._ensure_active_document()
+        scene = self._app.scene
+        if scene is not getattr(self, "_bound_scene", None) or \
+                len(_get_layers(scene)) != self._table.rowCount():
+            self.refresh()
+        viewport = self._sync_overlay()
+        if viewport is None:
             return
-        if overlay.geometry() != viewport.rect():
-            overlay.setGeometry(viewport.rect())
-        overlay.raise_()
-        overlay.update()
         try:
             composer = getattr(
                 viewport.window(), "_composer", None)
@@ -1654,9 +1797,7 @@ class LayerLineweightsPanel(QWidget):
         self._chk_section = QCheckBox(
             "Cross-section inherits layer")
         self._chk_section.setChecked(True)
-        self._chk_section.toggled.connect(
-            lambda on: setattr(self, "section_inherit", on)
-            or self._redraw())
+        self._chk_section.toggled.connect(self._on_section_inherit)
         sec.addWidget(self._chk_section)
         self._btn_section_color = QPushButton("Section color")
         self._btn_section_color.clicked.connect(
@@ -1665,9 +1806,7 @@ class LayerLineweightsPanel(QWidget):
         self._spin_section = QDoubleSpinBox()
         self._spin_section.setRange(0.05, 5.0)
         self._spin_section.setValue(0.50)
-        self._spin_section.valueChanged.connect(
-            lambda v: setattr(self, "section_width", v)
-            or self._redraw())
+        self._spin_section.valueChanged.connect(self._on_section_width)
         sec.addWidget(self._spin_section)
         root.addLayout(sec)
         btn_dxf = QPushButton("Export CAD (.DXF) with Layer Lineweights...")
@@ -1697,40 +1836,206 @@ class LayerLineweightsPanel(QWidget):
             log.exception("Failed to render preview")
             QMessageBox.critical(self, "Render Preview Error", str(e))
 
-    def _redraw(self) -> None:
+    def _collect_state(self, scene):
+        """JSON-safe state of the panel for the scene's document."""
+        names = set()
+        for layer in _get_layers(scene):
+            name = _layer_name(layer)
+            if name is not None:
+                names.add(str(name))
+        known = set(getattr(self, "_hide_known", set()) or set())
+        all_names = sorted(names | {str(n) for n in known})
+        render_hide = {}
+        for name in all_names:
+            render_hide[name] = name in self._hidden_layers
+        return {
+            "version": STATE_VERSION,
+            "enabled": bool(self.enabled),
+            "use_layer_colors": bool(self.use_layer_colors),
+            "wireframe": bool(self.wireframe),
+            "px_per_mm": float(self.px_per_mm),
+            "no_layer_weight": float(self._no_layer_weight),
+            "section_inherit": bool(self.section_inherit),
+            "section_color": [float(c)
+                              for c in tuple(self.section_color)[:3]],
+            "section_width": float(self.section_width),
+            "render_hide": render_hide,
+            "layer_colors": {
+                str(name): [float(c) for c in tuple(rgb)[:3]]
+                for name, rgb in self._layer_colors.items()
+                if name is not None},
+            "layer_scales": {
+                str(name): float(value)
+                for name, value in self._layer_scales.items()
+                if name is not None},
+        }
+
+    def _store_state(self, scene=None):
+        """Write the panel state into scene.plugin_data (saved .igz)."""
+        if scene is None:
+            scene = self._app.scene
+        if scene is None:
+            return
+        try:
+            data = getattr(scene, "plugin_data", None)
+            if not isinstance(data, dict):
+                data = {}
+                scene.plugin_data = data
+            state = self._collect_state(scene)
+            json.dumps(state)
+            data[self._state_key] = state
+        except Exception:
+            log.exception("Layer Lineweights: could not store document state")
+
+    def _load_document_state(self, scene):
+        """Restore this document's panel state (defaults for a new one)."""
+        state = None
+        if scene is not None:
+            data = getattr(scene, "plugin_data", None)
+            if isinstance(data, dict):
+                raw = data.get(self._state_key)
+                if not isinstance(raw, dict) and \
+                        self._state_key != PLUGIN_KEY:
+                    raw = data.get(PLUGIN_KEY)
+                if isinstance(raw, dict):
+                    state = raw
+        self._loading_state = True
+        try:
+            self.enabled = True
+            self.use_layer_colors = True
+            self.wireframe = False
+            self.px_per_mm = 2.0
+            self._no_layer_weight = 0.50
+            self.section_inherit = True
+            self.section_color = (1.0, 0.0, 0.0)
+            self.section_width = 0.50
+            self._layer_colors = {}
+            self._layer_scales = {}
+            self._hidden_layers = set()
+            self._hide_known = set()
+            if state:
+                self.enabled = bool(state.get("enabled", True))
+                self.use_layer_colors = bool(
+                    state.get("use_layer_colors", True))
+                self.wireframe = bool(state.get("wireframe", False))
+                try:
+                    self.px_per_mm = max(1.0, min(
+                        20.0, float(state.get("px_per_mm", 2.0))))
+                except Exception:
+                    pass
+                try:
+                    self._no_layer_weight = max(
+                        0.01, float(state.get("no_layer_weight", 0.50)))
+                except Exception:
+                    pass
+                self.section_inherit = bool(
+                    state.get("section_inherit", True))
+                try:
+                    rgb = list(state.get(
+                        "section_color", (1.0, 0.0, 0.0)))
+                    if len(rgb) >= 3:
+                        self.section_color = tuple(
+                            float(c) for c in rgb[:3])
+                except Exception:
+                    pass
+                try:
+                    self.section_width = max(0.05, min(
+                        5.0, float(state.get("section_width", 0.50))))
+                except Exception:
+                    pass
+                mapping = state.get("render_hide")
+                if isinstance(mapping, dict):
+                    for name, checked in mapping.items():
+                        self._hide_known.add(name)
+                        if checked:
+                            self._hidden_layers.add(name)
+                colors = state.get("layer_colors")
+                if isinstance(colors, dict):
+                    for name, rgb in colors.items():
+                        try:
+                            self._layer_colors[name] = tuple(
+                                float(c) for c in list(rgb)[:3])
+                        except Exception:
+                            pass
+                scales = state.get("layer_scales")
+                if isinstance(scales, dict):
+                    for name, value in scales.items():
+                        try:
+                            self._layer_scales[name] = float(value)
+                        except Exception:
+                            pass
+            self._apply_state_to_controls()
+        finally:
+            self._loading_state = False
+
+    def _apply_state_to_controls(self):
+        for widget, value in (
+                (getattr(self, "_chk_enable", None), bool(self.enabled)),
+                (getattr(self, "_chk_color", None),
+                 bool(self.use_layer_colors)),
+                (getattr(self, "_spin_scale", None),
+                 float(self.px_per_mm)),
+                (getattr(self, "_chk_section", None),
+                 bool(self.section_inherit)),
+                (getattr(self, "_spin_section", None),
+                 float(self.section_width))):
+            if widget is None:
+                continue
+            try:
+                widget.setChecked(value)
+            except Exception:
+                try:
+                    widget.setValue(value)
+                except Exception:
+                    pass
+
+    def _redraw(self, mark_dirty=True) -> None:
         try:
             scene = self._app.scene
-            if scene is not None:
+            if scene is not None and mark_dirty:
                 scene.version += 1
+            self._sync_overlay()
             viewport = self._app.viewport
-            overlay = getattr(self, "_overlay_widget", None)
-            if overlay is not None:
-                overlay.setGeometry(viewport.rect())
-                overlay.raise_()
-                overlay.update()
-            viewport.update()
+            if viewport is not None:
+                viewport.update()
         except Exception:
             pass
 
+    def _persist_state(self) -> None:
+        """Persist this document's state and repaint."""
+        try:
+            self._store_state()
+        except Exception:
+            pass
+        self._redraw()
+
     def refresh(self) -> None:
+        scene = self._app.scene
+        switched = scene is not getattr(self, "_bound_scene", None)
+        if switched:
+            self._bound_scene = scene
+            self._load_document_state(scene)
         self._building = True
         try:
             self._table.setRowCount(0)
-            for r_idx, ly in enumerate(_get_layers(self._app.scene)):
+            known = getattr(self, "_hide_known", None)
+            if not isinstance(known, set):
+                known = set()
+                self._hide_known = known
+            for r_idx, ly in enumerate(_get_layers(scene)):
+                name = getattr(ly, "name", f"Layer {r_idx}")
                 self._table.insertRow(r_idx)
-                it_name = QTableWidgetItem(getattr(ly, "name", f"Layer {r_idx}"))
+                it_name = QTableWidgetItem(name)
                 it_name.setFlags(it_name.flags() & ~Qt.ItemIsEditable)
+                # A layer created after the state was saved starts
+                # with Render hide marked, like a fresh document.
+                if name not in known:
+                    self._hidden_layers.add(name)
+                    known.add(name)
                 chk = QCheckBox()
-                if getattr(ly, "name", None) not in \
-                        self._hidden_layers and not getattr(
-                            self, "_hide_initialised", False):
-                    self._hidden_layers.add(
-                        getattr(ly, "name", None))
-                chk.setChecked(getattr(ly, "name", None)
-                               in self._hidden_layers)
+                chk.setChecked(name in self._hidden_layers)
                 chk.toggled.connect(
-                    lambda on, n=getattr(ly, "name", None):
-                    self._on_layer_hide(n, on))
+                    lambda on, n=name: self._on_layer_hide(n, on))
                 self._table.setCellWidget(r_idx, 0, chk)
                 self._table.setItem(r_idx, 1, it_name)
                 r, g, b = core_layers.layer_color(ly)
@@ -1752,11 +2057,17 @@ class LayerLineweightsPanel(QWidget):
                 sp.setDecimals(2)
                 sp.setSuffix(" mm")
                 sp.setValue(float(lw))
-                sp.valueChanged.connect(lambda v, obj=ly: self._on_lw(obj, v))
+                sp.valueChanged.connect(
+                    lambda v, obj=ly: self._on_lw(obj, v))
                 self._table.setCellWidget(r_idx, 3, sp)
         finally:
             self._building = False
             self._hide_initialised = True
+        self._store_state(scene)
+        if switched:
+            # Switching tabs must not mark the new document modified.
+            self._sync_overlay()
+            self._redraw(mark_dirty=False)
 
 
     def _draw_hatches(self, painter, scene, colors):
@@ -1809,23 +2120,42 @@ class LayerLineweightsPanel(QWidget):
                         QPointF(proj[0][0], proj[0][1]))
             painter.restore()
 
+    def _on_section_inherit(self, on):
+        if self._loading_state:
+            return
+        self.section_inherit = bool(on)
+        self._persist_state()
+
+    def _on_section_width(self, value):
+        if self._loading_state:
+            return
+        self.section_width = float(value)
+        self._persist_state()
+
     def _pick_section_color(self):
+        if self._loading_state:
+            return
         chosen = QColorDialog.getColor(
             QColor.fromRgbF(*self.section_color), self,
             "Section color")
         if chosen.isValid():
             self.section_color = (
                 chosen.redF(), chosen.greenF(), chosen.blueF())
-            self._redraw()
+            self._persist_state()
 
     def _on_layer_show(self, name, on):
+        if self._loading_state:
+            return
+        self._hide_known.add(name)
         if on:
             self._hidden_layers.discard(name)
         else:
             self._hidden_layers.add(name)
-        self._redraw()
+        self._persist_state()
 
     def _pick_layer_color(self, obj, btn):
+        if self._loading_state:
+            return
         name = getattr(obj, "name", None)
         current = self._layer_colors.get(name, (0.1, 0.1, 0.1))
         chosen = QColorDialog.getColor(
@@ -1838,39 +2168,52 @@ class LayerLineweightsPanel(QWidget):
                     layer.color = self._layer_colors[name]
             btn.setStyleSheet(
                 "background-color: %s" % chosen.name())
-            self._redraw()
+            self._persist_state()
 
     def _on_layer_scale(self, name, value):
+        if self._loading_state:
+            return
         self._layer_scales[name] = float(value)
-        self._redraw()
+        self._persist_state()
 
     def _on_layer_hide(self, name, on):
+        if self._loading_state:
+            return
+        self._hide_known.add(name)
         if on:
             self._hidden_layers.add(name)
         else:
             self._hidden_layers.discard(name)
-        self._redraw()
+        self._persist_state()
 
     def _on_lw(self, obj, val: float) -> None:
-        if not self._building:
+        if not self._building and not self._loading_state:
             obj.lineweight = round(float(val), 3)
-            self._redraw()
+            self._persist_state()
 
     def _on_toggle(self, c: bool) -> None:
-        self.enabled = c
-        self._redraw()
+        if self._loading_state:
+            return
+        self.enabled = bool(c)
+        self._persist_state()
 
     def _on_wireframe(self, c: bool) -> None:
-        self.wireframe = c
-        self._redraw()
+        if self._loading_state:
+            return
+        self.wireframe = bool(c)
+        self._persist_state()
 
     def _on_color(self, c: bool) -> None:
-        self.use_layer_colors = c
-        self._redraw()
+        if self._loading_state:
+            return
+        self.use_layer_colors = bool(c)
+        self._persist_state()
 
     def _on_scale(self, v: float) -> None:
+        if self._loading_state:
+            return
         self.px_per_mm = float(v)
-        self._redraw()
+        self._persist_state()
 
     def _apply_preset(self) -> None:
         w = float(self._combo.currentData())
@@ -2402,14 +2745,40 @@ class LayerLineweightsTool(Tool):
         return panel
 
 
+def _watch_documents(app, panel):
+    """Refresh the panel when another project comes to the front."""
+    hook = getattr(app, "on_document_changed", None)
+    if callable(hook):
+        try:
+            hook(panel._on_document_changed)
+            return
+        except Exception:
+            log.exception("Layer Lineweights: document hook failed")
+    win = getattr(app, "window", None)
+    try:
+        win = win() if callable(win) else win
+    except Exception:
+        win = None
+    signal = getattr(win, "documentChanged", None)
+    if signal is not None and hasattr(signal, "connect"):
+        try:
+            signal.connect(panel._on_document_changed)
+        except Exception:
+            log.exception("Layer Lineweights: document signal failed")
+
+
 def setup(app):
     try:
-        viewport = getattr(app, "viewport", None)
+        try:
+            viewport = getattr(app, "viewport", None)
+        except Exception:
+            viewport = None
         panel = LayerLineweightsPanel(app=app, viewport=viewport)
         add_panel = getattr(app, "add_panel", None)
         if callable(add_panel):
             add_panel("layer_lineweights", panel,
                       "Layer Lineweights")
+        _watch_documents(app, panel)
         return panel
     except Exception:
         log.exception("Layer Lineweights setup failed")
